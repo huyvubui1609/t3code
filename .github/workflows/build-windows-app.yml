@@ -38,11 +38,16 @@ jobs:
         run: vp run build:desktop:bundle
 
       - name: Package Windows NSIS installer
-        run: vp run dist:desktop:artifact --platform win --target nsis --arch x64
+        run: vp run dist:desktop:artifact --platform win --target nsis --arch x64 --output-dir release-publish
+
+      - name: Inspect output directory
+        run: Get-ChildItem -Path release-publish, release -ErrorAction SilentlyContinue
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: t3code-windows-setup
-          path: release-publish/*
-          if-no-files-found: warn
+          path: |
+            release-publish/*
+            release/*
+          if-no-files-found: error
