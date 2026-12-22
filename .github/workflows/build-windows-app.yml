@@ -1,0 +1,48 @@
+name: Build Windows Desktop App
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package Windows Desktop Installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install
+
+      - name: Copy default configuration
+        run: cp .env.example .env
+
+      - name: Build JS bundle
+        run: vp run build:desktop:bundle
+
+      - name: Package Windows NSIS installer
+        run: vp run dist:desktop:artifact --platform win --target nsis --arch x64
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3code-windows-setup
+          path: release-publish/*
+          if-no-files-found: warn
