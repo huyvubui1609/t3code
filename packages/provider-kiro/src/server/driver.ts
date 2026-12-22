@@ -32,6 +32,7 @@ import {
   checkKiroProviderStatus,
   kiroDefaultModelId,
 } from "./status.ts";
+import { readKiroUsageLimits } from "./usageLimits.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("kiro");
 const decodeKiroSettings = Schema.decodeSync(KiroSettings);
@@ -103,6 +104,9 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    const checkUsageLimits = readKiroUsageLimits(effectiveConfig, processEnv).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
       getSettings: snapshotSettings.getSettings,
@@ -111,9 +115,18 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
+        Effect.flatMap((provider) =>
+          provider.enabled && provider.installed && provider.auth.status === "authenticated"
+            ? checkUsageLimits.pipe(
+                Effect.map((usageLimits) => ({ ...provider, usageLimits })),
+                Effect.orElseSucceed(() => provider),
+              )
+            : Effect.succeed(provider),
+        ),
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ),
+      checkUsageLimits,
     }).pipe(
       Effect.mapError(
         (cause) =>

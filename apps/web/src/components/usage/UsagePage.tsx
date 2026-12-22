@@ -91,6 +91,7 @@ import {
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
 import { UsageLimitsSection } from "./UsageLimits";
+import { UsageCreditsSection } from "./UsageCredits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
@@ -213,6 +214,7 @@ export function UsagePage() {
   }));
   const metric = preferences.metric;
   const showingLimits = metric === "limits";
+  const showingCredits = metric === "credits";
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   const refreshingRef = useRef(false);
@@ -234,7 +236,7 @@ export function UsagePage() {
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
   const shownHourly = shownWindow.resolution === "hour";
-  const refreshingUsage = isRefreshing && !showingLimits;
+  const refreshingUsage = isRefreshing && !showingLimits && !showingCredits;
   const showingKept = shown !== null && shown.window !== window;
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const presentationsWithProviders = useAtomValue(
@@ -271,7 +273,7 @@ export function UsagePage() {
     });
   };
   const selectMetric = (nextMetric: UsageMetric) => {
-    if (nextMetric === "limits") setLimitsNow(Date.now());
+    if (nextMetric === "limits" || nextMetric === "credits") setLimitsNow(Date.now());
     updatePreferences({ metric: nextMetric });
   };
   const refreshLimits = (automatic = false) =>
@@ -342,6 +344,15 @@ export function UsagePage() {
       });
       return;
     }
+    if (showingCredits) {
+      refreshingRef.current = true;
+      setIsRefreshing(true);
+      void Promise.all([refreshLimits(), refresh()]).finally(() => {
+        refreshingRef.current = false;
+        setIsRefreshing(false);
+      });
+      return;
+    }
     const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
     if (
       nextWindow.sinceDay !== window.sinceDay ||
@@ -373,8 +384,8 @@ export function UsagePage() {
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes provider limits from the server when the connected environment set changes
   useEffect(() => {
-    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
-  }, [showingLimits, connectedLimitsEnvironments]);
+    if ((showingLimits || showingCredits) && connectedLimitsEnvironments) autoRefreshLimits();
+  }, [showingLimits, showingCredits, connectedLimitsEnvironments]);
 
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =
@@ -468,9 +479,15 @@ export function UsagePage() {
         </ToggleGroup>
         <Button
           onClick={refreshWindow}
-          aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
+          aria-label={
+            showingLimits
+              ? gt`Refresh limits`
+              : showingCredits
+                ? gt`Refresh credits`
+                : gt`Refresh usage`
+          }
           aria-busy={isRefreshing}
-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+          disabled={isRefreshing || (!showingLimits && !showingCredits && !canReadDiagnostics)}
           size="icon-sm"
           variant="ghost"
         >
@@ -525,9 +542,15 @@ export function UsagePage() {
         </Select>
         <Button
           onClick={refreshWindow}
-          aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
+          aria-label={
+            showingLimits
+              ? gt`Refresh limits`
+              : showingCredits
+                ? gt`Refresh credits`
+                : gt`Refresh usage`
+          }
           aria-busy={isRefreshing}
-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+          disabled={isRefreshing || (!showingLimits && !showingCredits && !canReadDiagnostics)}
           size="icon-sm"
           variant="ghost"
         >
@@ -565,6 +588,14 @@ export function UsagePage() {
                 hiddenProviders={hiddenProviders}
                 now={limitsNow}
               />
+            ) : showingCredits ? (
+              <UsageCreditsSection
+                presentations={presentationsWithProviders}
+                selectedEnvironmentIds={selectedEnvironmentIds}
+                hiddenProviders={hiddenProviders}
+                merged={merged}
+                now={limitsNow}
+              />
             ) : shown === null ? (
               <UsageSkeleton />
             ) : !canReadDiagnostics ? (
@@ -596,7 +627,7 @@ export function UsagePage() {
           </WorkspacePageContainer>
         </ScrollArea>
       </div>
-      {showingLimits ? null : (
+      {showingLimits || showingCredits ? null : (
         <UsageModelDialogHost
           models={merged.models}
           environments={shown?.environments ?? selectedEnvironments}

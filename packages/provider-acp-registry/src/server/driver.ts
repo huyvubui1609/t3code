@@ -68,6 +68,7 @@ import {
   makeAcpRegistryLearnedModelOptionsStore,
   withAcpRegistryLearnedModelOptions,
 } from "./learnedModelOptions.ts";
+import { readCopilotUsageLimits } from "./copilotAcp.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -709,6 +710,16 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       environment,
       hostEnvironment,
     );
+    const isCopilot =
+      effectiveConfig.agentId === "github-copilot-cli" ||
+      (effectiveConfig.source === "local" &&
+        /^copilot(\.exe|\.cmd)?$/i.test(effectiveConfig.commandPath.split(/[\\/]/).pop() ?? ""));
+    const checkUsageLimits = isCopilot
+      ? readCopilotUsageLimits(processEnvironment).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        )
+      : undefined;
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
@@ -859,6 +870,14 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           : provider,
       ),
       Effect.flatMap(withLiveRuntimeState),
+      Effect.flatMap((provider) =>
+        isCopilot && checkUsageLimits && provider.enabled && provider.installed && provider.status === "ready"
+          ? checkUsageLimits.pipe(
+              Effect.map((usageLimits) => ({ ...provider, usageLimits })),
+              Effect.orElseSucceed(() => provider),
+            )
+          : Effect.succeed(provider),
+      ),
     );
     const modelsToDiscover = Effect.fn("AcpRegistryDriver.modelsToDiscover")(function* (
       provider: ServerProvider,
@@ -1068,6 +1087,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      ...(checkUsageLimits ? { checkUsageLimits } : {}),
       enrichSnapshot: Effect.fn("enrichSnapshot")(function* ({
         snapshot,
         getSnapshot,
