@@ -391,6 +391,8 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
     try {
       NodeFs.mkdirSync(profileDir, { recursive: true });
       probeEnvironment.HOME = profileDir;
+      probeEnvironment.KIRO_HOME = profileDir;
+      probeEnvironment.KIRO_DATA_DIR = profileDir;
     } catch {
       // fallback
     }

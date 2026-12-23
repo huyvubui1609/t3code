@@ -231,15 +231,17 @@ export function kiroCliUsageToLimits(
     plan = headerMatch[2]?.trim();
   }
 
-  // Sum all "(X of Y" occurrences (covering plan credits, bonus credits, trial credits)
-  const creditMatches = [...clean.matchAll(/\(([0-9.]+)\s+of\s+([0-9.]+)/gi)];
+  // Sum all "(X of Y" or "(X / Y" occurrences (covering plan credits, bonus credits, trial credits, with comma support e.g. 10,000.00)
+  const creditMatches = [...clean.matchAll(/\(?([0-9.,]+)\s+(?:of|\/)\s+([0-9.,]+)/gi)];
   let totalUsed = 0;
   let totalLimit = 0;
   let hasCredits = false;
 
   for (const match of creditMatches) {
-    const used = parseFloat(match[1] ?? "");
-    const limit = parseFloat(match[2] ?? "");
+    const rawUsed = (match[1] ?? "").replace(/,/g, "");
+    const rawLimit = (match[2] ?? "").replace(/,/g, "");
+    const used = parseFloat(rawUsed);
+    const limit = parseFloat(rawLimit);
     if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) {
       totalUsed += used;
       totalLimit += limit;
@@ -266,10 +268,15 @@ export function kiroCliUsageToLimits(
     });
   }
 
+  const firstErrorLine = clean
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("Estimated Usage"));
+
   return makeUnavailableUsageLimits({
     checkedAt,
     reason: "probeFailed",
-    message: "Could not parse Kiro credits.",
+    message: firstErrorLine ? `Kiro: ${firstErrorLine}` : "Could not parse Kiro credits.",
   });
 }
 
@@ -286,15 +293,28 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
   const probeTimeoutMs = resolveProviderProbeTimeoutMs("kiro", 90_000, environment);
 
   return yield* Effect.gen(function* () {
-    // 1. Poll Kiro CLI /usage with isolated HOME for concurrent accounts
+    let lastProbeError: string | undefined;
+
+    // 1. Poll Kiro CLI /usage with isolated KIRO_HOME and stagger for concurrent accounts
     const cliEnv: NodeJS.ProcessEnv = { ...environment };
+    let profileDir: string | undefined;
     if (environment.KIRO_API_KEY?.trim() && instanceId) {
-      const profileDir = NodePath.join(NodeOs.tmpdir(), "t3-kiro-profiles", instanceId);
+      profileDir = NodePath.join(NodeOs.tmpdir(), "t3-kiro-profiles", instanceId);
       try {
         NodeFs.mkdirSync(profileDir, { recursive: true });
         cliEnv.HOME = profileDir;
+        cliEnv.KIRO_HOME = profileDir;
+        cliEnv.KIRO_DATA_DIR = profileDir;
       } catch {
         // fallback to standard env
+      }
+
+      // Stagger concurrent accounts to prevent CPU/lock contention and rate limiting
+      const match = instanceId.match(/_?(\d+)$/);
+      const instanceIndex = match ? parseInt(match[1], 10) : 0;
+      if (instanceIndex > 0) {
+        const staggerDelayMs = Math.min(instanceIndex * 2_000, 15_000);
+        yield* Effect.sleep(`${staggerDelayMs} millis`);
       }
     }
 
@@ -311,6 +331,9 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
       const combined = `${cliResult.value.stdout}\n${cliResult.value.stderr}`.trim();
       const limits = kiroCliUsageToLimits(combined, checkedAt);
       if (limits.windows.length > 0) return limits;
+      if (limits.unavailable?.message) {
+        lastProbeError = limits.unavailable.message;
+      }
     }
 
     // 2. Check local auth/cache files
@@ -319,11 +342,19 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
     const homeDir = yield* HostProcess.HomeDirectory;
 
     if (Option.isSome(fs) && Option.isSome(path)) {
-      const cacheFiles = [
-        path.value.join(homeDir, ".kiro", "cache", "balance.json"),
-        path.value.join(homeDir, ".kiro", "auth.json"),
-        path.value.join(homeDir, ".kiro", "credentials.json"),
-      ];
+      const searchDirs = [homeDir];
+      if (profileDir) {
+        searchDirs.unshift(profileDir);
+      }
+
+      const cacheFiles = searchDirs.flatMap((dir) => [
+        path.value.join(dir, ".kiro", "cache", "balance.json"),
+        path.value.join(dir, ".kiro", "auth.json"),
+        path.value.join(dir, ".kiro", "credentials.json"),
+        path.value.join(dir, "cache", "balance.json"),
+        path.value.join(dir, "auth.json"),
+        path.value.join(dir, "credentials.json"),
+      ]);
 
       for (const filePath of cacheFiles) {
         const exists = yield* fs.value.exists(filePath).pipe(Effect.orElseSucceed(() => false));
@@ -343,7 +374,7 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
     return makeUnavailableUsageLimits({
       checkedAt,
       reason: "probeFailed",
-      message: "Kiro could not read usage limits.",
+      message: lastProbeError ?? "Kiro could not read usage limits.",
     });
   }).pipe(
     Effect.timeout(`${probeTimeoutMs + 5_000} millis`),

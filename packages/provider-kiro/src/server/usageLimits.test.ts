@@ -186,6 +186,26 @@ Bonus (2.10 of 10.00 bonus credits)
     ]);
   });
 
+  it("parses kiro cli /usage output with formatted numbers and commas", () => {
+    const output = `
+Estimated Usage | resets on 2026-02-01 | KIRO POWER
+Credits (7,095.84 / 10,000.00 covered in plan)
+    `;
+    const limits = kiroCliUsageToLimits(output, checkedAt);
+    expect(limits.windows).toEqual([
+      {
+        id: "credits",
+        kind: "monthly",
+        label: "KIRO POWER Credits",
+        usedPercent: 70.96,
+        usedCount: 7095.84,
+        totalCount: 10000,
+        unit: "Credits",
+        resetsAt: "2026-02-01T00:00:00.000Z",
+      },
+    ]);
+  });
+
   it("returns unavailable when kiro cli says not logged in", () => {
     const output = "Not logged in";
     const limits = kiroCliUsageToLimits(output, checkedAt);
