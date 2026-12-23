@@ -1,3 +1,6 @@
+import * as NodeFs from "node:fs";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
 import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
 import type { KiroSettings } from "../settings.ts";
 import * as DateTime from "effect/DateTime";
@@ -6,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
@@ -272,20 +276,34 @@ export function kiroCliUsageToLimits(
 export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
   settings: KiroSettings,
   environment: NodeJS.ProcessEnv = process.env,
+  instanceId?: string,
 ) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!settings.enabled) {
     return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
   }
 
+  const probeTimeoutMs = resolveProviderProbeTimeoutMs("kiro", 90_000, environment);
+
   return yield* Effect.gen(function* () {
-    // 1. Poll Kiro CLI /usage
+    // 1. Poll Kiro CLI /usage with isolated HOME for concurrent accounts
+    const cliEnv: NodeJS.ProcessEnv = { ...environment };
+    if (environment.KIRO_API_KEY?.trim() && instanceId) {
+      const profileDir = NodePath.join(NodeOs.tmpdir(), "t3-kiro-profiles", instanceId);
+      try {
+        NodeFs.mkdirSync(profileDir, { recursive: true });
+        cliEnv.HOME = profileDir;
+      } catch {
+        // fallback to standard env
+      }
+    }
+
     const cliResult = yield* runKiroCli(
       settings,
       ["chat", "--no-interactive", "/usage"],
-      environment,
+      cliEnv,
     ).pipe(
-      Effect.timeout("15 seconds"),
+      Effect.timeout(`${probeTimeoutMs} millis`),
       Effect.option,
     );
 
@@ -322,14 +340,18 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
       }
     }
 
-    return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: "Kiro could not read usage limits.",
+    });
   }).pipe(
-    Effect.timeout("18 seconds"),
+    Effect.timeout(`${probeTimeoutMs + 5_000} millis`),
     Effect.orElseSucceed(() =>
       makeUnavailableUsageLimits({
         checkedAt,
         reason: "probeFailed",
-        message: "Kiro could not read usage limits.",
+        message: "Kiro usage limits probe timed out.",
       }),
     ),
   );

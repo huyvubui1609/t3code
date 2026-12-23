@@ -104,7 +104,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
     } satisfies KiroSettings;
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    const checkUsageLimits = readKiroUsageLimits(effectiveConfig, processEnv).pipe(
+    const checkUsageLimits = readKiroUsageLimits(effectiveConfig, processEnv, instanceId).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({

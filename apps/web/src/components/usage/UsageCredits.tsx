@@ -59,6 +59,8 @@ function isCreditWindow(window: ServerProviderUsageWindow): boolean {
 }
 
 function isCreditBasedProvider(provider: ServerProvider): boolean {
+  if (!provider.enabled) return false;
+  if (provider.auth.status !== "authenticated") return false;
   const driver = (provider.driver || "").toLowerCase();
   if (driver === "kiro") return true;
   if (driver.includes("copilot") && (provider.usageLimits?.windows.length ?? 0) > 0) return true;
