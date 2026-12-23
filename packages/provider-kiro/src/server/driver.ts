@@ -114,7 +114,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: checkKiroProviderStatus(effectiveConfig, processEnv, instanceId).pipe(
         Effect.flatMap((provider) =>
           provider.enabled && provider.installed && provider.auth.status === "authenticated"
             ? checkUsageLimits.pipe(

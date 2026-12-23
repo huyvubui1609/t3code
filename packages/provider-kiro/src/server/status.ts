@@ -1,3 +1,6 @@
+import * as NodeFs from "node:fs";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
 import { loadProviderModule } from "@t3tools/provider-core/server/lazyAdapter";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
@@ -52,6 +55,7 @@ const KIRO_BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [
 ];
 const KIRO_API_KEY_ENV = "KIRO_API_KEY";
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
+const KIRO_AUTH_PROBE_TIMEOUT_MS = 60_000;
 
 /**
  * The agent picker is not a model trait, but the composer reads options per
@@ -139,15 +143,23 @@ export function kiroAuthFromWhoami(
   output: { readonly code: number; readonly stdout: string } | undefined,
   environment: NodeJS.ProcessEnv,
 ): ServerProviderAuth {
-  if (output === undefined) return { status: "unknown" };
+  const hasApiKey = Boolean(environment[KIRO_API_KEY_ENV]?.trim());
+  if (output === undefined) {
+    return hasApiKey
+      ? { status: "authenticated", type: "api_key", label: "Kiro API key" }
+      : { status: "unknown" };
+  }
   if (output.code !== 0) {
+    if (hasApiKey) {
+      return { status: "authenticated", type: "api_key", label: "Kiro API key" };
+    }
     return output.stdout.includes('"account":null')
       ? { status: "unauthenticated" }
       : { status: "unknown" };
   }
   const firstLine = output.stdout.trimStart().split("\n", 1)[0] ?? "";
   const account = Option.getOrUndefined(decodeKiroWhoami(firstLine.trim()));
-  if (account?.accountType === "ApiKey" || environment[KIRO_API_KEY_ENV]?.trim()) {
+  if (account?.accountType === "ApiKey" || hasApiKey) {
     return { status: "authenticated", type: "api_key", label: "Kiro API key" };
   }
   return {
@@ -356,6 +368,7 @@ const probeKiroAgents = Effect.fn("KiroProvider.probeKiroAgents")(function* (
 export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(function* (
   settings: KiroSettings,
   environment: NodeJS.ProcessEnv,
+  instanceId?: string,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!settings.enabled) {
@@ -369,7 +382,19 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
   }
 
   // Short-lived probes can interrupt Kiro's updater and leave a partial installer on disk.
-  const probeEnvironment = { ...providerProbeEnvironment(environment), KIRO_NO_AUTO_UPDATE: "1" };
+  const probeEnvironment: NodeJS.ProcessEnv = {
+    ...providerProbeEnvironment(environment),
+    KIRO_NO_AUTO_UPDATE: "1",
+  };
+  if (environment[KIRO_API_KEY_ENV]?.trim() && instanceId) {
+    const profileDir = NodePath.join(NodeOs.tmpdir(), "t3-kiro-profiles", instanceId);
+    try {
+      NodeFs.mkdirSync(profileDir, { recursive: true });
+      probeEnvironment.HOME = profileDir;
+    } catch {
+      // fallback
+    }
+  }
   const versionResult = yield* runKiroCli(settings, ["--version"], probeEnvironment).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("kiro", VERSION_PROBE_TIMEOUT_MS, environment),
@@ -405,7 +430,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
     ["whoami", "--format", "json"],
     probeEnvironment,
   ).pipe(
-    Effect.timeoutOption(resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment)),
+    Effect.timeoutOption(resolveProviderProbeTimeoutMs("kiro", KIRO_AUTH_PROBE_TIMEOUT_MS, environment)),
     Effect.result,
   );
   const auth = kiroAuthFromWhoami(
@@ -434,14 +459,14 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
               probeEnvironment,
             ).pipe(
               Effect.timeoutOption(
-                resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment),
+                resolveProviderProbeTimeoutMs("kiro", KIRO_AUTH_PROBE_TIMEOUT_MS, environment),
               ),
               Effect.map((output) => kiroModelsFromList(Option.getOrUndefined(output))),
               Effect.orElseSucceed(() => undefined),
             ),
             probeKiroAgents(settings, probeEnvironment).pipe(
               Effect.timeoutOption(
-                resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment),
+                resolveProviderProbeTimeoutMs("kiro", KIRO_AUTH_PROBE_TIMEOUT_MS, environment),
               ),
               Effect.map(Option.getOrUndefined),
               Effect.orElseSucceed(() => undefined),
