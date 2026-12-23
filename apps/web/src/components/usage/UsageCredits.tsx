@@ -4,7 +4,6 @@ import type {
   ServerProviderUsageWindow,
   UsageProviderKind,
 } from "@t3tools/contracts";
-import { formatCount, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 import {
   formatResetsIn,
   resetCreditChoices,
@@ -13,17 +12,15 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
-import { T, useGT, useLocale, useMessages } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   CoinsIcon,
   ExternalLinkIcon,
   TicketIcon,
-  ZapIcon,
 } from "lucide-react";
 import { useState } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
-import { cn } from "../../lib/utils";
 import type { environmentPresentations } from "../../state/presentation";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { Badge } from "../ui/badge";
@@ -46,46 +43,48 @@ interface UsageCreditsSectionProps {
 interface CreditAccountEntry {
   readonly environmentId: EnvironmentId;
   readonly provider: ServerProvider;
-  readonly totalTokens: number;
-  readonly costUsd: number;
-  readonly sessions: number;
-  readonly isCreditBased: boolean;
   readonly creditWindows: readonly ServerProviderUsageWindow[];
 }
 
 function isCreditWindow(window: ServerProviderUsageWindow): boolean {
+  if (window.unit !== undefined && window.unit.length > 0) return true;
+  if (window.totalCount !== undefined && window.totalCount > 0) return true;
   const text = `${window.id} ${window.label}`.toLowerCase();
   return (
     text.includes("credit") ||
+    text.includes("aic") ||
     text.includes("balance") ||
-    window.id === "individual" ||
-    window.kind === "other"
+    window.id === "individual"
   );
 }
 
 function isCreditBasedProvider(provider: ServerProvider): boolean {
+  const driver = (provider.driver || "").toLowerCase();
+  if (driver === "kiro") return true;
+  if (driver.includes("copilot") && (provider.usageLimits?.windows.length ?? 0) > 0) return true;
   if (provider.usageLimits?.resetCredits !== undefined) return true;
   if (provider.usageLimits?.windows.some(isCreditWindow)) return true;
-  if (provider.usageLimits?.zeroSpendCap) return true;
-  if (provider.auth?.type?.toLowerCase().includes("credit")) return true;
   return false;
+}
+
+function formatCreditAmount(value: number): string {
+  if (Number.isInteger(value)) return String(value);
+  return value.toFixed(2).replace(/\.?0+$/, "");
 }
 
 export function UsageCreditsSection({
   presentations,
   selectedEnvironmentIds,
   hiddenProviders,
-  merged,
   now,
 }: UsageCreditsSectionProps) {
   const gt = useGT();
-  const locale = useLocale();
 
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
     [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider]?.driverKind),
   );
 
-  const rawEntries: CreditAccountEntry[] = [];
+  const entries: CreditAccountEntry[] = [];
   for (const [environmentId, presentation] of presentations) {
     if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) {
       continue;
@@ -95,45 +94,46 @@ export function UsageCreditsSection({
 
     for (const provider of config.providers) {
       if (hiddenDrivers.has(provider.driver)) continue;
+      if (!isCreditBasedProvider(provider)) continue;
 
-      const providerEntry = Object.entries(PROVIDER_PRESENTATION).find(
-        ([, p]) => p.driverKind === provider.driver,
-      );
-      const usageKind = providerEntry?.[0] as UsageProviderKind | undefined;
-
-      const totals = merged.providers.find((entry) => entry.provider === usageKind);
       const creditWindows = provider.usageLimits?.windows.filter(isCreditWindow) ?? [];
-      const creditBased = isCreditBasedProvider(provider);
-
-      rawEntries.push({
+      entries.push({
         environmentId,
         provider,
-        totalTokens: totals?.totalTokens ?? 0,
-        costUsd: totals?.costUsd ?? 0,
-        sessions: totals?.sessions ?? 0,
-        isCreditBased: creditBased,
         creditWindows,
       });
     }
   }
 
-  // Filter to credit-based providers; fallback to all added providers if none explicitly report credit limits
-  const creditOnlyEntries = rawEntries.filter((entry) => entry.isCreditBased);
-  const targetEntries = creditOnlyEntries.length > 0 ? creditOnlyEntries : rawEntries;
-
-  // Sắp xếp: provider sử dụng nhiều nhất nằm trên đầu (highest usage on top)
-  const sortedEntries = targetEntries.toSorted((left, right) => {
-    const leftUsage = left.totalTokens > 0 ? left.totalTokens : left.costUsd * 1_000_000;
-    const rightUsage = right.totalTokens > 0 ? right.totalTokens : right.costUsd * 1_000_000;
-    if (rightUsage !== leftUsage) return rightUsage - leftUsage;
-    return right.sessions - left.sessions;
+  // Sắp xếp: provider có tên hoặc instanceId cố định
+  const sortedEntries = entries.toSorted((left, right) => {
+    const leftName = left.provider.displayName || left.provider.instanceId || "";
+    const rightName = right.provider.displayName || right.provider.instanceId || "";
+    return leftName.localeCompare(rightName, undefined, { numeric: true });
   });
 
   const totalBankedCredits = sortedEntries.reduce(
     (sum, entry) => sum + (entry.provider.usageLimits?.resetCredits?.availableCount ?? 0),
     0,
   );
-  const topConsumer = sortedEntries[0]?.totalTokens ? sortedEntries[0] : null;
+
+  // Aggregate pool credit totals by unit
+  const poolTotals = new Map<string, { used: number; total: number }>();
+  for (const entry of sortedEntries) {
+    for (const win of entry.creditWindows) {
+      const unit = win.unit || "Credits";
+      if (typeof win.totalCount === "number" && win.totalCount > 0) {
+        const current = poolTotals.get(unit) ?? { used: 0, total: 0 };
+        const used =
+          typeof win.usedCount === "number"
+            ? win.usedCount
+            : ((win.usedPercent ?? 0) / 100) * win.totalCount;
+        current.used += used;
+        current.total += win.totalCount;
+        poolTotals.set(unit, current);
+      }
+    }
+  }
 
   if (sortedEntries.length === 0) {
     return (
@@ -143,7 +143,7 @@ export function UsageCreditsSection({
           <T>No credit-based providers configured</T>
         </p>
         <p className="mt-1 max-w-md text-xs">
-          <T>Connect or configure a provider with credit-based allowance or reset credits (such as Codex, Claude, Grok, or Kiro).</T>
+          <T>Connect or configure an AI credit-based provider (such as Kiro or GitHub Copilot) to view credit balance and limits.</T>
         </p>
       </div>
     );
@@ -155,54 +155,54 @@ export function UsageCreditsSection({
       <div className="grid gap-4 sm:grid-cols-3">
         <div className="flex flex-col gap-1 rounded-xl border p-4">
           <span className="text-xs text-muted-foreground font-medium">
-            <T>Credit Providers</T>
+            <T>Credit Accounts</T>
           </span>
           <span className="text-2xl font-semibold tabular-nums text-foreground">
             {sortedEntries.length}
           </span>
           <span className="text-2xs text-muted-foreground">
-            {creditOnlyEntries.length > 0
-              ? gt`Active credit reporting`
-              : gt`Configured providers`}
+            {gt`Configured credit providers`}
           </span>
         </div>
 
-        <div className="flex flex-col gap-1 rounded-xl border p-4">
-          <span className="text-xs text-muted-foreground font-medium">
-            <T>Top Consumer</T>
-          </span>
-          <span className="truncate text-2xl font-semibold text-foreground">
-            {topConsumer
-              ? topConsumer.provider.displayName ?? topConsumer.provider.driver
-              : "-"}
-          </span>
-          <span className="text-2xs text-muted-foreground tabular-nums">
-            {topConsumer
-              ? gt`${formatTokens(topConsumer.totalTokens, locale)} used`
-              : gt`No usage recorded`}
-          </span>
-        </div>
+        {Array.from(poolTotals.entries()).map(([unit, { used, total }]) => {
+          const remaining = Math.max(0, total - used);
+          return (
+            <div key={unit} className="flex flex-col gap-1 rounded-xl border p-4">
+              <span className="text-xs text-muted-foreground font-medium">
+                {gt`Total Pool (${unit})`}
+              </span>
+              <span className="truncate text-2xl font-semibold tabular-nums text-foreground">
+                {formatCreditAmount(remaining)} / {formatCreditAmount(total)}
+              </span>
+              <span className="text-2xs text-muted-foreground tabular-nums">
+                {gt`${formatCreditAmount(remaining)} ${unit} remaining (${Math.round((remaining / total) * 100)}% left)`}
+              </span>
+            </div>
+          );
+        })}
 
-        <div className="flex flex-col gap-1 rounded-xl border p-4">
-          <span className="text-xs text-muted-foreground font-medium">
-            <T>Banked Reset Credits</T>
-          </span>
-          <span className="text-2xl font-semibold tabular-nums text-foreground">
-            {totalBankedCredits}
-          </span>
-          <span className="text-2xs text-muted-foreground">
-            <T>Available across accounts</T>
-          </span>
-        </div>
+        {totalBankedCredits > 0 ? (
+          <div className="flex flex-col gap-1 rounded-xl border p-4">
+            <span className="text-xs text-muted-foreground font-medium">
+              <T>Banked Reset Credits</T>
+            </span>
+            <span className="text-2xl font-semibold tabular-nums text-foreground">
+              {totalBankedCredits}
+            </span>
+            <span className="text-2xs text-muted-foreground">
+              <T>Available fast-reset tokens</T>
+            </span>
+          </div>
+        ) : null}
       </div>
 
-      {/* Provider cards ranked by usage */}
+      {/* Provider cards rendered in limits-pooled style */}
       <div className="flex flex-col gap-4">
-        {sortedEntries.map((entry, index) => (
+        {sortedEntries.map((entry) => (
           <CreditProviderCard
             key={`${entry.environmentId}:${entry.provider.instanceId}`}
             entry={entry}
-            rank={index + 1}
             now={now}
           />
         ))}
@@ -213,16 +213,13 @@ export function UsageCreditsSection({
 
 function CreditProviderCard({
   entry,
-  rank,
   now,
 }: {
   readonly entry: CreditAccountEntry;
-  readonly rank: number;
   readonly now: number;
 }) {
-  const { environmentId, provider, totalTokens, costUsd, sessions, creditWindows } = entry;
+  const { environmentId, provider, creditWindows } = entry;
   const gt = useGT();
-  const locale = useLocale();
   const m = useMessages();
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
 
@@ -231,7 +228,7 @@ function CreditProviderCard({
   const [confirmingChoice, setConfirmingChoice] = useState<ReturnType<typeof resetCreditChoices>[number] | null>(null);
 
   const displayName = provider.displayName?.trim() || String(provider.driver);
-  const planLabel = provider.auth.label || (entry.isCreditBased ? "Credit-based" : undefined);
+  const planLabel = provider.auth.label || provider.usageLimits?.plan;
   const externalUsage = provider.usageLimits?.externalUsage;
 
   const choices =
@@ -257,16 +254,6 @@ function CreditProviderCard({
             <span className="text-xs text-muted-foreground font-mono">
               [{provider.instanceId}]
             </span>
-            {rank === 1 && totalTokens > 0 ? (
-              <Badge variant="default" className="gap-1 font-semibold">
-                <ZapIcon className="size-3" />
-                <T>#1 Most Used</T>
-              </Badge>
-            ) : (
-              <Badge variant="outline" className="tabular-nums">
-                #{rank}
-              </Badge>
-            )}
             {planLabel ? (
               <Badge variant="secondary" className="truncate">
                 {planLabel}
@@ -283,35 +270,7 @@ function CreditProviderCard({
         ) : null}
       </div>
 
-      {/* Usage Telemetry */}
-      <div className="grid grid-cols-3 gap-2 rounded-lg bg-muted/40 p-3 sm:gap-4">
-        <div className="flex flex-col gap-0.5">
-          <span className="text-2xs text-muted-foreground uppercase font-medium">
-            <T>Tokens</T>
-          </span>
-          <span className="text-sm font-medium tabular-nums text-foreground sm:text-base">
-            {formatTokens(totalTokens, locale)}
-          </span>
-        </div>
-        <div className="flex flex-col gap-0.5">
-          <span className="text-2xs text-muted-foreground uppercase font-medium">
-            <T>Estimated Cost</T>
-          </span>
-          <span className="text-sm font-medium tabular-nums text-foreground sm:text-base">
-            {formatUsd(costUsd, locale)}
-          </span>
-        </div>
-        <div className="flex flex-col gap-0.5">
-          <span className="text-2xs text-muted-foreground uppercase font-medium">
-            <T>Sessions</T>
-          </span>
-          <span className="text-sm font-medium tabular-nums text-foreground sm:text-base">
-            {formatCount(sessions, locale)}
-          </span>
-        </div>
-      </div>
-
-      {/* Credit Limits Progress Bars */}
+      {/* Credit Windows Quota Bars */}
       {creditWindows.length > 0 ? (
         <div className="space-y-3 pt-1">
           {creditWindows.map((window) => {
@@ -320,14 +279,35 @@ function CreditProviderCard({
             const resetsIn = formatResetsIn(window, now, m);
             const color = barColor(provider.driver);
 
+            const hasCounts =
+              typeof window.totalCount === "number" && window.totalCount > 0;
+            const total = window.totalCount ?? 0;
+            const used =
+              typeof window.usedCount === "number"
+                ? window.usedCount
+                : ((window.usedPercent ?? 0) / 100) * total;
+            const left = Math.max(0, Math.round((total - used) * 100) / 100);
+            const unit = window.unit || "Credits";
+
+            let readoutText: string;
+            if (hasCounts) {
+              if (showUsed) {
+                readoutText = `${formatCreditAmount(used)} / ${formatCreditAmount(total)} ${unit} (${displayPercent}% used)`;
+              } else {
+                readoutText = `${formatCreditAmount(left)} / ${formatCreditAmount(total)} ${unit} (${remaining}% left)`;
+              }
+            } else {
+              readoutText = showUsed
+                ? gt`${displayPercent}% used`
+                : gt`${remaining}% left`;
+            }
+
             return (
               <div key={window.id} className="space-y-1.5">
                 <div className="flex items-center justify-between gap-3 text-xs">
                   <span className="font-medium text-foreground">{window.label}</span>
                   <span className="tabular-nums text-muted-foreground">
-                    {showUsed
-                      ? gt`${displayPercent}% used`
-                      : gt`${remaining}% left`}
+                    {readoutText}
                     {resetsIn ? ` · ${resetsIn}` : ""}
                   </span>
                 </div>
@@ -344,7 +324,11 @@ function CreditProviderCard({
             );
           })}
         </div>
-      ) : null}
+      ) : (
+        <div className="text-xs text-muted-foreground italic py-1">
+          {provider.usageLimits?.unavailable?.message || gt`Waiting for credit usage limits probe…`}
+        </div>
+      )}
 
       {/* Banked Reset Credits */}
       {resetCredits && resetCredits.availableCount > 0 ? (

@@ -280,6 +280,7 @@ export function extractCopilotSubagentUpdate(
 export interface CopilotQuotaSnapshotData {
   readonly entitlement?: number;
   readonly remaining?: number;
+  readonly used?: number;
   readonly percent_remaining?: number;
   readonly used_percent?: number;
   readonly quota_reset_date?: string;
@@ -356,24 +357,52 @@ export function copilotUsageResponseToLimits(
 
   for (const [id, snapshot] of snapshotsMap.entries()) {
     let usedPercent: number | undefined;
+    let usedCount: number | undefined;
+    let totalCount: number | undefined;
 
-    if (typeof snapshot.used_percent === "number" && Number.isFinite(snapshot.used_percent)) {
-      usedPercent = clampPercent(snapshot.used_percent);
-    } else if (
-      typeof snapshot.percent_remaining === "number" &&
-      Number.isFinite(snapshot.percent_remaining)
-    ) {
-      usedPercent = clampPercent(100 - snapshot.percent_remaining);
-    } else if (
+    if (
       typeof snapshot.entitlement === "number" &&
       typeof snapshot.remaining === "number" &&
       Number.isFinite(snapshot.entitlement) &&
       Number.isFinite(snapshot.remaining) &&
       snapshot.entitlement > 0
     ) {
-      usedPercent = clampPercent(
-        ((snapshot.entitlement - snapshot.remaining) / snapshot.entitlement) * 100,
-      );
+      usedCount = snapshot.entitlement - snapshot.remaining;
+      totalCount = snapshot.entitlement;
+      usedPercent = clampPercent((usedCount / totalCount) * 100);
+    } else if (
+      typeof snapshot.entitlement === "number" &&
+      typeof snapshot.used === "number" &&
+      Number.isFinite(snapshot.entitlement) &&
+      Number.isFinite(snapshot.used) &&
+      snapshot.entitlement > 0
+    ) {
+      usedCount = snapshot.used;
+      totalCount = snapshot.entitlement;
+      usedPercent = clampPercent((usedCount / totalCount) * 100);
+    } else if (typeof snapshot.used_percent === "number" && Number.isFinite(snapshot.used_percent)) {
+      usedPercent = clampPercent(snapshot.used_percent);
+      if (typeof snapshot.entitlement === "number" && snapshot.entitlement > 0) {
+        totalCount = snapshot.entitlement;
+        if (typeof snapshot.remaining === "number") {
+          usedCount = snapshot.entitlement - snapshot.remaining;
+        } else {
+          usedCount = Math.round((usedPercent / 100) * totalCount);
+        }
+      }
+    } else if (
+      typeof snapshot.percent_remaining === "number" &&
+      Number.isFinite(snapshot.percent_remaining)
+    ) {
+      usedPercent = clampPercent(100 - snapshot.percent_remaining);
+      if (typeof snapshot.entitlement === "number" && snapshot.entitlement > 0) {
+        totalCount = snapshot.entitlement;
+        if (typeof snapshot.remaining === "number") {
+          usedCount = snapshot.entitlement - snapshot.remaining;
+        } else {
+          usedCount = Math.round((usedPercent / 100) * totalCount);
+        }
+      }
     }
 
     if (usedPercent === undefined) continue;
@@ -385,6 +414,9 @@ export function copilotUsageResponseToLimits(
       kind: "monthly",
       label: formatCopilotWindowLabel(id, snapshot.name),
       usedPercent,
+      ...(usedCount !== undefined ? { usedCount } : {}),
+      ...(totalCount !== undefined ? { totalCount } : {}),
+      unit: "AIC",
       ...(resetsAt ? { resetsAt } : {}),
     });
   }

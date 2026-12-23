@@ -87,15 +87,21 @@ export function kiroBalanceResponseToLimits(
   if (data.credits && typeof data.credits === "object") {
     const c = data.credits;
     let usedPercent: number | undefined;
+    let usedCount: number | undefined;
+    let totalCount: number | undefined;
 
-    if (typeof c.usedPercent === "number") {
+    if (typeof c.total === "number" && typeof c.remaining === "number" && c.total > 0) {
+      usedCount = Math.round((c.total - c.remaining) * 100) / 100;
+      totalCount = Math.round(c.total * 100) / 100;
+      usedPercent = (usedCount / totalCount) * 100;
+    } else if (typeof c.total === "number" && typeof c.used === "number" && c.total > 0) {
+      usedCount = Math.round(c.used * 100) / 100;
+      totalCount = Math.round(c.total * 100) / 100;
+      usedPercent = (usedCount / totalCount) * 100;
+    } else if (typeof c.usedPercent === "number") {
       usedPercent = c.usedPercent;
     } else if (typeof c.used_percent === "number") {
       usedPercent = c.used_percent;
-    } else if (typeof c.total === "number" && typeof c.remaining === "number" && c.total > 0) {
-      usedPercent = ((c.total - c.remaining) / c.total) * 100;
-    } else if (typeof c.total === "number" && typeof c.used === "number" && c.total > 0) {
-      usedPercent = (c.used / c.total) * 100;
     }
 
     if (usedPercent !== undefined && Number.isFinite(usedPercent)) {
@@ -108,6 +114,9 @@ export function kiroBalanceResponseToLimits(
             kind: "monthly",
             label: "Credits",
             usedPercent: clampPercent(usedPercent),
+            ...(usedCount !== undefined ? { usedCount } : {}),
+            ...(totalCount !== undefined ? { totalCount } : {}),
+            unit: "Credits",
             ...(resetsAt ? { resetsAt } : {}),
           },
         ],
@@ -117,33 +126,46 @@ export function kiroBalanceResponseToLimits(
 
   // 3. Flat balance or quota object
   let usedPercent: number | undefined;
-  if (typeof data.usedPercent === "number") {
-    usedPercent = data.usedPercent;
-  } else if (typeof data.used_percent === "number") {
-    usedPercent = data.used_percent;
-  } else if (data.quota && typeof data.quota === "object") {
+  let usedCount: number | undefined;
+  let totalCount: number | undefined;
+
+  if (data.quota && typeof data.quota === "object") {
     const q = data.quota;
-    if (typeof q.usedPercent === "number") {
-      usedPercent = q.usedPercent;
-    } else if (typeof q.limit === "number" && typeof q.used === "number" && q.limit > 0) {
-      usedPercent = (q.used / q.limit) * 100;
+    if (typeof q.limit === "number" && typeof q.used === "number" && q.limit > 0) {
+      usedCount = Math.round(q.used * 100) / 100;
+      totalCount = Math.round(q.limit * 100) / 100;
+      usedPercent = (usedCount / totalCount) * 100;
     } else if (typeof q.limit === "number" && typeof q.remaining === "number" && q.limit > 0) {
-      usedPercent = ((q.limit - q.remaining) / q.limit) * 100;
+      usedCount = Math.round((q.limit - q.remaining) * 100) / 100;
+      totalCount = Math.round(q.limit * 100) / 100;
+      usedPercent = (usedCount / totalCount) * 100;
+    } else if (typeof q.usedPercent === "number") {
+      usedPercent = q.usedPercent;
     }
   } else if (typeof data.limit === "number" && typeof data.used === "number" && data.limit > 0) {
-    usedPercent = (data.used / data.limit) * 100;
+    usedCount = Math.round(data.used * 100) / 100;
+    totalCount = Math.round(data.limit * 100) / 100;
+    usedPercent = (usedCount / totalCount) * 100;
   } else if (
     typeof data.total_credits === "number" &&
     typeof data.remaining_credits === "number" &&
     data.total_credits > 0
   ) {
-    usedPercent = ((data.total_credits - data.remaining_credits) / data.total_credits) * 100;
+    usedCount = Math.round((data.total_credits - data.remaining_credits) * 100) / 100;
+    totalCount = Math.round(data.total_credits * 100) / 100;
+    usedPercent = (usedCount / totalCount) * 100;
   } else if (
     typeof data.limit === "number" &&
     typeof data.balance === "number" &&
     data.limit > 0
   ) {
-    usedPercent = ((data.limit - data.balance) / data.limit) * 100;
+    usedCount = Math.round((data.limit - data.balance) * 100) / 100;
+    totalCount = Math.round(data.limit * 100) / 100;
+    usedPercent = (usedCount / totalCount) * 100;
+  } else if (typeof data.usedPercent === "number") {
+    usedPercent = data.usedPercent;
+  } else if (typeof data.used_percent === "number") {
+    usedPercent = data.used_percent;
   }
 
   if (usedPercent !== undefined && Number.isFinite(usedPercent)) {
@@ -157,6 +179,9 @@ export function kiroBalanceResponseToLimits(
           kind: "monthly",
           label: "Credits",
           usedPercent: clampPercent(usedPercent),
+          ...(usedCount !== undefined ? { usedCount } : {}),
+          ...(totalCount !== undefined ? { totalCount } : {}),
+          unit: "Credits",
           ...(resetsAt ? { resetsAt } : {}),
         },
       ],
@@ -164,6 +189,84 @@ export function kiroBalanceResponseToLimits(
   }
 
   return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
+}
+
+/** Parses stdout of `kiro-cli chat --no-interactive "/usage"` */
+export function kiroCliUsageToLimits(
+  output: string,
+  checkedAt: string,
+): ServerProviderUsageLimits {
+  if (!output || typeof output !== "string") {
+    return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
+  }
+
+  // Strip ANSI escape codes
+  const clean = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim();
+
+  if (/not logged in/i.test(clean)) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: "Not logged in to Kiro.",
+    });
+  }
+
+  // Parse header: Estimated Usage | resets on YYYY-MM-DD | KIRO POWER
+  const headerMatch = clean.match(/Estimated Usage\s*\|\s*resets on ([0-9-]+)\s*\|\s*(.*)/i);
+  let resetsAt: string | undefined;
+  let plan: string | undefined;
+  if (headerMatch) {
+    const rawDate = headerMatch[1]?.trim();
+    if (rawDate) {
+      try {
+        resetsAt = new Date(`${rawDate}T00:00:00.000Z`).toISOString();
+      } catch {
+        // keep undefined
+      }
+    }
+    plan = headerMatch[2]?.trim();
+  }
+
+  // Sum all "(X of Y" occurrences (covering plan credits, bonus credits, trial credits)
+  const creditMatches = [...clean.matchAll(/\(([0-9.]+)\s+of\s+([0-9.]+)/gi)];
+  let totalUsed = 0;
+  let totalLimit = 0;
+  let hasCredits = false;
+
+  for (const match of creditMatches) {
+    const used = parseFloat(match[1] ?? "");
+    const limit = parseFloat(match[2] ?? "");
+    if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) {
+      totalUsed += used;
+      totalLimit += limit;
+      hasCredits = true;
+    }
+  }
+
+  if (hasCredits && totalLimit > 0) {
+    const usedPercent = clampPercent((totalUsed / totalLimit) * 100);
+    return makeUsageLimits({
+      checkedAt,
+      windows: [
+        {
+          id: "credits",
+          kind: "monthly",
+          label: plan ? `${plan} Credits` : "Plan Credits",
+          usedPercent,
+          usedCount: Math.round(totalUsed * 100) / 100,
+          totalCount: Math.round(totalLimit * 100) / 100,
+          unit: "Credits",
+          ...(resetsAt ? { resetsAt } : {}),
+        },
+      ],
+    });
+  }
+
+  return makeUnavailableUsageLimits({
+    checkedAt,
+    reason: "probeFailed",
+    message: "Could not parse Kiro credits.",
+  });
 }
 
 export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
@@ -176,24 +279,20 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
   }
 
   return yield* Effect.gen(function* () {
-    // 1. Poll Kiro CLI balance
+    // 1. Poll Kiro CLI /usage
     const cliResult = yield* runKiroCli(
       settings,
-      ["balance", "--format", "json"],
+      ["chat", "--no-interactive", "/usage"],
       environment,
     ).pipe(
-      Effect.timeout("10 seconds"),
+      Effect.timeout("15 seconds"),
       Effect.option,
     );
 
-    if (Option.isSome(cliResult) && cliResult.value.code === 0) {
-      try {
-        const parsed = JSON.parse(cliResult.value.stdout.trim());
-        const limits = kiroBalanceResponseToLimits(parsed, checkedAt);
-        if (limits.windows.length > 0) return limits;
-      } catch {
-        // Fall through to file cache
-      }
+    if (Option.isSome(cliResult)) {
+      const combined = `${cliResult.value.stdout}\n${cliResult.value.stderr}`.trim();
+      const limits = kiroCliUsageToLimits(combined, checkedAt);
+      if (limits.windows.length > 0) return limits;
     }
 
     // 2. Check local auth/cache files
@@ -225,7 +324,7 @@ export const readKiroUsageLimits = Effect.fn("readKiroUsageLimits")(function* (
 
     return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
   }).pipe(
-    Effect.timeout("12 seconds"),
+    Effect.timeout("18 seconds"),
     Effect.orElseSucceed(() =>
       makeUnavailableUsageLimits({
         checkedAt,

@@ -40,12 +40,18 @@ describe("copilotUsageResponseToLimits", () => {
     assert.isDefined(chat);
     assert.strictEqual(chat?.label, "Chat");
     assert.strictEqual(chat?.usedPercent, 25);
+    assert.strictEqual(chat?.usedCount, 250);
+    assert.strictEqual(chat?.totalCount, 1000);
+    assert.strictEqual(chat?.unit, "AIC");
     assert.strictEqual(chat?.resetsAt, "2026-04-01T00:00:00.000Z");
 
     const premium = limits.windows.find((w) => w.id === "premium_interactions");
     assert.isDefined(premium);
     assert.strictEqual(premium?.label, "Premium Interactions");
     assert.strictEqual(premium?.usedPercent, 60);
+    assert.strictEqual(premium?.usedCount, 60);
+    assert.strictEqual(premium?.totalCount, 100);
+    assert.strictEqual(premium?.unit, "AIC");
   });
 
   it("calculates usedPercent from percent_remaining or entitlement/remaining", () => {
@@ -76,6 +82,9 @@ describe("copilotUsageResponseToLimits", () => {
     assert.isDefined(fast);
     assert.strictEqual(fast?.label, "Fast Requests");
     assert.strictEqual(fast?.usedPercent, 80);
+    assert.strictEqual(fast?.usedCount, 400);
+    assert.strictEqual(fast?.totalCount, 500);
+    assert.strictEqual(fast?.unit, "AIC");
   });
 
   it("handles array-format quota_snapshots and custom labels", () => {
