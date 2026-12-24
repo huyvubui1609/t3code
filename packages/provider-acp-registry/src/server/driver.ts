@@ -871,10 +871,14 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       ),
       Effect.flatMap(withLiveRuntimeState),
       Effect.flatMap((provider) =>
-        isCopilot && checkUsageLimits && provider.enabled && provider.installed && provider.status === "ready"
+        isCopilot &&
+        checkUsageLimits &&
+        provider.enabled &&
+        provider.installed &&
+        provider.status === "ready"
           ? checkUsageLimits.pipe(
               Effect.map((usageLimits) => ({ ...provider, usageLimits })),
-              Effect.catchAllDefect(() => Effect.succeed(provider)),
+              Effect.catchDefect(() => Effect.succeed(provider)),
               Effect.orElseSucceed(() => provider),
             )
           : Effect.succeed(provider),

@@ -378,7 +378,10 @@ export function copilotUsageResponseToLimits(
       usedCount = snapshot.used;
       totalCount = snapshot.entitlement;
       usedPercent = clampPercent((usedCount / totalCount) * 100);
-    } else if (typeof snapshot.used_percent === "number" && Number.isFinite(snapshot.used_percent)) {
+    } else if (
+      typeof snapshot.used_percent === "number" &&
+      Number.isFinite(snapshot.used_percent)
+    ) {
       usedPercent = clampPercent(snapshot.used_percent);
       if (typeof snapshot.entitlement === "number" && snapshot.entitlement > 0) {
         totalCount = snapshot.entitlement;
@@ -596,7 +599,7 @@ export const readCopilotUsageLimits = Effect.fn("readCopilotUsageLimits")(functi
         }),
     });
   }).pipe(
-    Effect.catchAllDefect((cause) =>
+    Effect.catchDefect((cause) =>
       Effect.succeed(
         makeUnavailableUsageLimits({
           checkedAt: new Date().toISOString(),
