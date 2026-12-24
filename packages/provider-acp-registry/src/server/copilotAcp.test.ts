@@ -1,227 +1,117 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import {
-  copilotUsageResponseToLimits,
-  readCopilotUsageLimits,
-  readStoredCopilotToken,
-} from "./copilotAcp.ts";
+import { copilotQuotaToLimits, takeCopilotRpcMessages } from "./copilotAcp.ts";
 
-describe("copilotUsageResponseToLimits", () => {
-  const CHECKED_AT = "2026-03-31T12:00:00.000Z";
+const CHECKED_AT = "2026-03-31T12:00:00.000Z";
 
-  it("converts object-based quota_snapshots with used_percent", () => {
-    const response = {
-      quota_reset_date: "2026-04-01T00:00:00.000Z",
-      quota_snapshots: {
-        chat: {
-          used_percent: 25,
-          entitlement: 1000,
-          remaining: 750,
-        },
-        premium_interactions: {
-          used_percent: 60,
-          entitlement: 100,
-          remaining: 40,
-        },
-      },
-    };
+const snapshot = (overrides: Record<string, unknown>) => ({
+  isUnlimitedEntitlement: false,
+  entitlementRequests: 0,
+  usedRequests: 0,
+  remainingPercentage: 0,
+  tokenBasedBilling: true,
+  ...overrides,
+});
 
-    const limits = copilotUsageResponseToLimits(response, CHECKED_AT);
-    assert.isUndefined(limits.unavailable);
-    assert.strictEqual(limits.checkedAt, CHECKED_AT);
-    assert.strictEqual(limits.windows.length, 2);
-
-    const chat = limits.windows.find((w) => w.id === "chat");
-    assert.isDefined(chat);
-    assert.strictEqual(chat?.label, "Chat");
-    assert.strictEqual(chat?.usedPercent, 25);
-    assert.strictEqual(chat?.usedCount, 250);
-    assert.strictEqual(chat?.totalCount, 1000);
-    assert.strictEqual(chat?.unit, "AIC");
-    assert.strictEqual(chat?.resetsAt, "2026-04-01T00:00:00.000Z");
-
-    const premium = limits.windows.find((w) => w.id === "premium_interactions");
-    assert.isDefined(premium);
-    assert.strictEqual(premium?.label, "Premium Interactions");
-    assert.strictEqual(premium?.usedPercent, 60);
-    assert.strictEqual(premium?.usedCount, 60);
-    assert.strictEqual(premium?.totalCount, 100);
-    assert.strictEqual(premium?.unit, "AIC");
-  });
-
-  it("calculates usedPercent from percent_remaining or entitlement/remaining", () => {
-    const response = {
-      quota_snapshots: {
-        completions: {
-          percent_remaining: 35,
-          quota_reset_date: "2026-04-15T00:00:00.000Z",
-        },
-        fast_requests: {
-          entitlement: 500,
-          remaining: 100,
+describe("copilotQuotaToLimits", () => {
+  it("reports the premium quota of a paid plan in AI credits", () => {
+    const limits = copilotQuotaToLimits(
+      {
+        quotaSnapshots: {
+          chat: snapshot({ isUnlimitedEntitlement: true, remainingPercentage: 100 }),
+          completions: snapshot({ isUnlimitedEntitlement: true, remainingPercentage: 100 }),
+          premium_interactions: snapshot({
+            entitlementRequests: 200,
+            usedRequests: 126,
+            remainingPercentage: 37,
+            resetDate: "2027-01-01T00:00:00.000Z",
+          }),
         },
       },
-    };
+      CHECKED_AT,
+    );
 
-    const limits = copilotUsageResponseToLimits(response, CHECKED_AT);
-    assert.isUndefined(limits.unavailable);
-    assert.strictEqual(limits.windows.length, 2);
-
-    const completions = limits.windows.find((w) => w.id === "completions");
-    assert.isDefined(completions);
-    assert.strictEqual(completions?.label, "Code Completions");
-    assert.strictEqual(completions?.usedPercent, 65);
-    assert.strictEqual(completions?.resetsAt, "2026-04-15T00:00:00.000Z");
-
-    const fast = limits.windows.find((w) => w.id === "fast_requests");
-    assert.isDefined(fast);
-    assert.strictEqual(fast?.label, "Fast Requests");
-    assert.strictEqual(fast?.usedPercent, 80);
-    assert.strictEqual(fast?.usedCount, 400);
-    assert.strictEqual(fast?.totalCount, 500);
-    assert.strictEqual(fast?.unit, "AIC");
-  });
-
-  it("handles array-format quota_snapshots and custom labels", () => {
-    const response = {
-      reset_date: "2026-05-01T00:00:00.000Z",
-      quota_snapshots: [
+    assert.deepStrictEqual(limits, {
+      checkedAt: CHECKED_AT,
+      windows: [
         {
-          id: "custom_agent_budget",
-          name: "Agent Budget",
-          used_percent: 45,
-        },
-        {
-          id: "special_quota",
-          used_percent: 10,
+          id: "plan",
+          kind: "monthly",
+          label: "AI Credits",
+          usedPercent: 63,
+          usedCount: 126,
+          totalCount: 200,
+          unit: "AIC",
+          resetsAt: "2027-01-01T00:00:00.000Z",
         },
       ],
-    };
-
-    const limits = copilotUsageResponseToLimits(response, CHECKED_AT);
-    assert.isUndefined(limits.unavailable);
-    assert.strictEqual(limits.windows.length, 2);
-
-    const custom = limits.windows.find((w) => w.id === "custom_agent_budget");
-    assert.isDefined(custom);
-    assert.strictEqual(custom?.label, "Agent Budget");
-    assert.strictEqual(custom?.usedPercent, 45);
-    assert.strictEqual(custom?.resetsAt, "2026-05-01T00:00:00.000Z");
-
-    const special = limits.windows.find((w) => w.id === "special_quota");
-    assert.isDefined(special);
-    assert.strictEqual(special?.label, "Special Quota");
-    assert.strictEqual(special?.usedPercent, 10);
+    });
   });
 
-  it("returns unavailable when no quota information is present", () => {
-    const limits = copilotUsageResponseToLimits({}, CHECKED_AT);
-    assert.isDefined(limits.unavailable);
-    assert.strictEqual(limits.unavailable?.reason, "unsupported");
-    assert.strictEqual(limits.windows.length, 0);
-
-    const nullLimits = copilotUsageResponseToLimits(null, CHECKED_AT);
-    assert.isDefined(nullLimits.unavailable);
-    assert.strictEqual(nullLimits.unavailable?.reason, "unsupported");
-  });
-});
-
-describe("readStoredCopilotToken", () => {
-  it.layer(NodeServices.layer)("reads token from environment variables first", (it) => {
-    it.effect("picks COPILOT_TOKEN or GITHUB_TOKEN", () =>
-      Effect.gen(function* () {
-        const token = yield* readStoredCopilotToken({
-          COPILOT_TOKEN: "ghu_copilot_token_123",
-          GITHUB_TOKEN: "ghp_other_token",
-        });
-        assert.strictEqual(token, "ghu_copilot_token_123");
-      }),
+  it("reports the chat quota of Copilot Free, whose premium quota has no entitlement", () => {
+    const limits = copilotQuotaToLimits(
+      {
+        quotaSnapshots: {
+          chat: snapshot({ entitlementRequests: 200, usedRequests: 200, remainingPercentage: 0 }),
+          completions: snapshot({ entitlementRequests: 2000, remainingPercentage: 100 }),
+          premium_interactions: snapshot({}),
+        },
+      },
+      CHECKED_AT,
     );
+
+    assert.strictEqual(limits.windows.length, 1);
+    assert.strictEqual(limits.windows[0]?.usedPercent, 100);
+    assert.strictEqual(limits.windows[0]?.totalCount, 200);
   });
 
-  it.layer(NodeServices.layer)("reads token from hosts.json when env vars are absent", (it) => {
-    it.effect("finds oauth_token in ~/.config/github-copilot/hosts.json", () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const tempDir = yield* fs.makeTempDirectoryScoped();
-
-        const configDir = path.join(tempDir, ".config", "github-copilot");
-        yield* fs.makeDirectory(configDir, { recursive: true });
-
-        const hostsFile = path.join(configDir, "hosts.json");
-        yield* fs.writeFileString(
-          hostsFile,
-          JSON.stringify({
-            "github.com": {
-              user: "octocat",
-              oauth_token: "gho_cached_oauth_token",
-            },
+  it("keeps legacy premium requests out of the credit unit", () => {
+    const limits = copilotQuotaToLimits(
+      {
+        quotaSnapshots: {
+          premium_interactions: snapshot({
+            entitlementRequests: 300,
+            usedRequests: 75,
+            remainingPercentage: 75,
+            tokenBasedBilling: false,
           }),
-        );
-
-        const token = yield* readStoredCopilotToken({}).pipe(
-          Effect.provideService(HostProcess.HomeDirectory, tempDir),
-        );
-        assert.strictEqual(token, "gho_cached_oauth_token");
-      }),
+        },
+      },
+      CHECKED_AT,
     );
+
+    assert.strictEqual(limits.windows[0]?.label, "Premium Requests");
+    assert.isUndefined(limits.windows[0]?.unit);
+  });
+
+  it("has no limit to show for an unlimited plan", () => {
+    const limits = copilotQuotaToLimits(
+      {
+        quotaSnapshots: {
+          premium_interactions: snapshot({ isUnlimitedEntitlement: true, entitlementRequests: -1 }),
+        },
+      },
+      CHECKED_AT,
+    );
+
+    assert.strictEqual(limits.unavailable?.reason, "unsupported");
+    assert.strictEqual(copilotQuotaToLimits({}, CHECKED_AT).unavailable?.reason, "probeFailed");
   });
 });
 
-describe("readCopilotUsageLimits", () => {
-  it.layer(NodeServices.layer)("returns unavailable when no token is present", (it) => {
-    it.effect("handles missing auth token gracefully", () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tempDir = yield* fs.makeTempDirectoryScoped();
+describe("takeCopilotRpcMessages", () => {
+  const frame = (message: unknown) => {
+    const body = Buffer.from(JSON.stringify(message), "utf8");
+    return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+  };
 
-        const limits = yield* readCopilotUsageLimits({}).pipe(
-          Effect.provideService(HostProcess.HomeDirectory, tempDir),
-        );
-        assert.isDefined(limits.unavailable);
-        assert.strictEqual(limits.unavailable?.reason, "unsupported");
-      }),
-    );
-  });
+  it("waits for a frame split across chunks and counts its length in bytes", () => {
+    const stream = Buffer.concat([frame({ id: 1, result: "é✓" }), frame({ id: 2 })]);
+    const first = takeCopilotRpcMessages(stream.subarray(0, 30));
+    assert.deepStrictEqual(first.messages, []);
 
-  it.layer(NodeServices.layer)("fetches usage limits via HttpClient without throwing", (it) => {
-    it.effect("executes HttpClient request and decodes json", () =>
-      Effect.gen(function* () {
-        const fakeResponse = {
-          quota_reset_date: "2026-04-01T00:00:00.000Z",
-          quota_snapshots: {
-            chat: {
-              used_percent: 25,
-              entitlement: 1000,
-              remaining: 750,
-            },
-          },
-        };
-        const mockHttpClient = HttpClient.make((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(JSON.stringify(fakeResponse), { status: 200 }),
-            ),
-          ),
-        );
-
-        const limits = yield* readCopilotUsageLimits({ COPILOT_TOKEN: "mock-token" }).pipe(
-          Effect.provideService(HttpClient.HttpClient, mockHttpClient),
-        );
-
-        assert.isUndefined(limits.unavailable);
-        assert.strictEqual(limits.windows.length, 1);
-        assert.strictEqual(limits.windows[0]?.id, "chat");
-        assert.strictEqual(limits.windows[0]?.usedPercent, 25);
-      }),
-    );
+    const second = takeCopilotRpcMessages(Buffer.concat([first.rest, stream.subarray(30)]));
+    assert.deepStrictEqual(second.messages, [{ id: 1, result: "é✓" }, { id: 2 }]);
+    assert.strictEqual(second.rest.length, 0);
   });
 });

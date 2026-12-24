@@ -9,6 +9,7 @@ import {
   type LimitPoolMember,
   type LimitPoolWindow,
   paceRemainingPercent,
+  partitionCreditAccounts,
   remainingPercent,
   usageLimitDisplayPercent,
   type ResetCreditChoice,
@@ -82,10 +83,10 @@ export function AccountChip({ email }: { readonly email: string }) {
   );
 }
 
-type LimitPresentations = Parameters<typeof collectLimitAccounts>[0];
+export type LimitPresentations = Parameters<typeof collectLimitAccounts>[0];
 
 /** The model picker's initials for the instance that names this account. */
-function pickerInitials(account: LimitAccount, presentations: LimitPresentations) {
+export function pickerInitials(account: LimitAccount, presentations: LimitPresentations) {
   if (!account.namedBy) return undefined;
   const { environmentId, instanceId } = account.namedBy;
   const entries = sortProviderInstanceEntries(
@@ -95,13 +96,15 @@ function pickerInitials(account: LimitAccount, presentations: LimitPresentations
   return entry && resolveProviderInstanceInitials(entry, entries);
 }
 
-function AccountAvatar({
+export function AccountAvatar({
   account,
   badgeText,
+  acpRegistryIconUrl,
   className,
 }: {
   readonly account: LimitAccount;
   readonly badgeText: string | undefined;
+  readonly acpRegistryIconUrl?: string | undefined;
   readonly className?: string;
 }) {
   if (account.redeem) {
@@ -114,6 +117,7 @@ function AccountAvatar({
           String(account.driver)
         }
         accentColor={account.accentColor}
+        acpRegistryIconUrl={acpRegistryIconUrl}
         showBadge={Boolean(account.displayName)}
         badgeText={badgeText}
         indicatorBackground="var(--popover)"
@@ -125,7 +129,7 @@ function AccountAvatar({
   return account.email ? <AccountChip email={account.email} /> : null;
 }
 
-function AccountName({
+export function AccountName({
   account,
   className,
 }: {
@@ -363,12 +367,7 @@ function PoolSegment({
       {...props}
     />
   ) : (
-    <SegmentTriggers
-      account={account}
-      redeem={null}
-      presentations={presentations}
-      {...props}
-    />
+    <SegmentTriggers account={account} redeem={null} presentations={presentations} {...props} />
   );
 }
 
@@ -611,7 +610,10 @@ function PoolBar({
           >
             <div className="flex min-w-0 items-center gap-2">
               <AccountAvatar account={member.account} badgeText={badgeText} />
-              <AccountName account={member.account} className="truncate font-medium text-foreground" />
+              <AccountName
+                account={member.account}
+                className="truncate font-medium text-foreground"
+              />
             </div>
             <span className="rounded border border-dashed border-border px-2 py-0.5 text-2xs">
               {gt`$0 cap`}
@@ -810,9 +812,7 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const accounts = collectLimitAccounts(presentations).filter(
-    (account) => account.driver !== "kiro",
-  );
+  const accounts = partitionCreditAccounts(collectLimitAccounts(presentations)).plan;
   const pools = collectLimitPools(accounts, now);
   const quotaSources = collectHttpQuotaSources(presentations);
   const notices = collectLimitNotices(presentations, m);

@@ -715,9 +715,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       (effectiveConfig.source === "local" &&
         /^copilot(\.exe|\.cmd)?$/i.test(effectiveConfig.commandPath.split(/[\\/]/).pop() ?? ""));
     const checkUsageLimits = isCopilot
-      ? readCopilotUsageLimits(processEnvironment).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
+      ? catalog.resolve(effectiveConfig, host.paths.cwd, processEnvironment).pipe(
+          Effect.flatMap((resolved) => readCopilotUsageLimits(resolved.spawn)),
+          Effect.scoped,
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          // An agent that cannot be resolved has no usage to report; readiness explains why.
+          Effect.orElseSucceed(() => undefined),
         )
       : undefined;
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
@@ -877,7 +880,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         provider.installed &&
         provider.status === "ready"
           ? checkUsageLimits.pipe(
-              Effect.map((usageLimits) => ({ ...provider, usageLimits })),
+              Effect.map((usageLimits) => (usageLimits ? { ...provider, usageLimits } : provider)),
               Effect.catchDefect(() => Effect.succeed(provider)),
               Effect.orElseSucceed(() => provider),
             )

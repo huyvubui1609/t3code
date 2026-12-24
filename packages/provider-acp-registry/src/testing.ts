@@ -11,11 +11,9 @@ export {
   normalizeDevinToolCall,
 } from "./server/devinAcp.ts";
 export {
-  copilotUsageResponseToLimits,
   extractCopilotSubagentUpdate,
   makeCopilotSubagentRouting,
   readCopilotUsageLimits,
-  readStoredCopilotToken,
 } from "./server/copilotAcp.ts";
 export {
   acpRegistryProbeFailure,

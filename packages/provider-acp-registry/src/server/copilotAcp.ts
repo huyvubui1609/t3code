@@ -2,18 +2,20 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as AcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
-import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageLimits } from "@t3tools/contracts";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import * as DateTime from "effect/DateTime";
-import * as FileSystem from "effect/FileSystem";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import type { AcpSpawnInput } from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import type {
   AcpAdapterExtensionContext,
@@ -275,338 +277,182 @@ export function extractCopilotSubagentUpdate(
   };
 }
 
-export interface CopilotQuotaSnapshotData {
-  readonly entitlement?: number;
-  readonly remaining?: number;
-  readonly used?: number;
-  readonly percent_remaining?: number;
-  readonly used_percent?: number;
-  readonly quota_reset_date?: string;
-  readonly id?: string;
-  readonly name?: string;
-}
+const COPILOT_QUOTA_REQUEST_ID = 1;
+const COPILOT_QUOTA_TIMEOUT = "30 seconds";
+const RPC_HEADER_END = Buffer.from("\r\n\r\n");
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-export interface CopilotUsageResponseData {
-  readonly quota_reset_date?: string;
-  readonly reset_date?: string;
-  readonly quota_snapshots?:
-    | Record<string, CopilotQuotaSnapshotData>
-    | ReadonlyArray<CopilotQuotaSnapshotData>;
-  readonly monthly_quotas?:
-    | Record<string, CopilotQuotaSnapshotData>
-    | ReadonlyArray<CopilotQuotaSnapshotData>;
-  readonly plan?: string;
-}
+const CopilotQuotaSnapshot = Schema.Struct({
+  isUnlimitedEntitlement: Schema.optional(Schema.Boolean),
+  entitlementRequests: Schema.optional(Schema.Number),
+  usedRequests: Schema.optional(Schema.Number),
+  remainingPercentage: Schema.optional(Schema.Number),
+  resetDate: Schema.optional(Schema.String),
+  tokenBasedBilling: Schema.optional(Schema.Boolean),
+});
+const decodeCopilotQuota = Schema.decodeUnknownOption(
+  Schema.Struct({ quotaSnapshots: Schema.Record(Schema.String, CopilotQuotaSnapshot) }),
+);
 
-const COPILOT_WINDOW_LABELS: Record<string, string> = {
-  chat: "Chat",
-  premium_interactions: "Premium Interactions",
-  completions: "Code Completions",
-  fast_requests: "Fast Requests",
-  slow_requests: "Slow Requests",
-};
-
-function formatCopilotWindowLabel(id: string, name?: string): string {
-  if (name && name.trim().length > 0) return name.trim();
-  if (COPILOT_WINDOW_LABELS[id]) return COPILOT_WINDOW_LABELS[id];
-  return id
-    .split(/[_-]/)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
-}
-
-export function copilotUsageResponseToLimits(
-  response: unknown,
-  checkedAt: string,
-): ServerProviderUsageLimits {
-  if (!response || typeof response !== "object") {
+/** The plan budget Copilot's own `/usage` shows, from an `account.getQuota` result. */
+export function copilotQuotaToLimits(quota: unknown, checkedAt: string): ServerProviderUsageLimits {
+  const decoded = decodeCopilotQuota(quota);
+  if (Option.isNone(decoded)) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: "GitHub Copilot reported its usage in an unknown format.",
+    });
+  }
+  const { premium_interactions: premium, chat } = decoded.value.quotaSnapshots;
+  // Copilot Free meters agent work on the chat quota; its premium quota has no entitlement.
+  const plan =
+    premium && (premium.isUnlimitedEntitlement || (premium.entitlementRequests ?? 0) > 0)
+      ? premium
+      : chat;
+  const totalCount = plan?.entitlementRequests ?? 0;
+  if (!plan || plan.isUnlimitedEntitlement || totalCount <= 0) {
     return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
   }
-
-  const data = response as CopilotUsageResponseData;
-  const topResetDate = data.quota_reset_date || data.reset_date;
-  const snapshotsMap = new Map<string, CopilotQuotaSnapshotData>();
-
-  const ingest = (
-    source:
-      | Record<string, CopilotQuotaSnapshotData>
-      | ReadonlyArray<CopilotQuotaSnapshotData>
-      | undefined,
-  ) => {
-    if (!source) return;
-    if (Array.isArray(source)) {
-      for (const item of source) {
-        const id = item.id ?? item.name ?? "default";
-        snapshotsMap.set(id, item);
-      }
-    } else if (typeof source === "object") {
-      for (const [key, value] of Object.entries(source)) {
-        if (value && typeof value === "object") {
-          snapshotsMap.set(key, value);
-        }
-      }
-    }
-  };
-
-  ingest(data.quota_snapshots);
-  ingest(data.monthly_quotas);
-
-  const windows: ServerProviderUsageWindow[] = [];
-
-  for (const [id, snapshot] of snapshotsMap.entries()) {
-    let usedPercent: number | undefined;
-    let usedCount: number | undefined;
-    let totalCount: number | undefined;
-
-    if (
-      typeof snapshot.entitlement === "number" &&
-      typeof snapshot.remaining === "number" &&
-      Number.isFinite(snapshot.entitlement) &&
-      Number.isFinite(snapshot.remaining) &&
-      snapshot.entitlement > 0
-    ) {
-      usedCount = snapshot.entitlement - snapshot.remaining;
-      totalCount = snapshot.entitlement;
-      usedPercent = clampPercent((usedCount / totalCount) * 100);
-    } else if (
-      typeof snapshot.entitlement === "number" &&
-      typeof snapshot.used === "number" &&
-      Number.isFinite(snapshot.entitlement) &&
-      Number.isFinite(snapshot.used) &&
-      snapshot.entitlement > 0
-    ) {
-      usedCount = snapshot.used;
-      totalCount = snapshot.entitlement;
-      usedPercent = clampPercent((usedCount / totalCount) * 100);
-    } else if (
-      typeof snapshot.used_percent === "number" &&
-      Number.isFinite(snapshot.used_percent)
-    ) {
-      usedPercent = clampPercent(snapshot.used_percent);
-      if (typeof snapshot.entitlement === "number" && snapshot.entitlement > 0) {
-        totalCount = snapshot.entitlement;
-        if (typeof snapshot.remaining === "number") {
-          usedCount = snapshot.entitlement - snapshot.remaining;
-        } else {
-          usedCount = Math.round((usedPercent / 100) * totalCount);
-        }
-      }
-    } else if (
-      typeof snapshot.percent_remaining === "number" &&
-      Number.isFinite(snapshot.percent_remaining)
-    ) {
-      usedPercent = clampPercent(100 - snapshot.percent_remaining);
-      if (typeof snapshot.entitlement === "number" && snapshot.entitlement > 0) {
-        totalCount = snapshot.entitlement;
-        if (typeof snapshot.remaining === "number") {
-          usedCount = snapshot.entitlement - snapshot.remaining;
-        } else {
-          usedCount = Math.round((usedPercent / 100) * totalCount);
-        }
-      }
-    }
-
-    if (usedPercent === undefined) continue;
-
-    const resetsAt = snapshot.quota_reset_date || topResetDate || undefined;
-
-    windows.push({
-      id,
-      kind: "monthly",
-      label: formatCopilotWindowLabel(id, snapshot.name),
-      usedPercent,
-      ...(usedCount !== undefined ? { usedCount } : {}),
-      ...(totalCount !== undefined ? { totalCount } : {}),
-      unit: "AIC",
-      ...(resetsAt ? { resetsAt } : {}),
-    });
-  }
-
-  return windows.length > 0
-    ? makeUsageLimits({ checkedAt, windows })
-    : makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
+  const usedCount = plan.usedRequests ?? 0;
+  const resetsAt = plan.resetDate
+    ? Option.getOrUndefined(Option.map(DateTime.make(plan.resetDate), DateTime.formatIso))
+    : undefined;
+  return makeUsageLimits({
+    checkedAt,
+    windows: [
+      {
+        id: "plan",
+        kind: "monthly",
+        label: plan.tokenBasedBilling ? "AI Credits" : "Premium Requests",
+        usedPercent: clampPercent(
+          plan.remainingPercentage === undefined
+            ? (usedCount / totalCount) * 100
+            : 100 - plan.remainingPercentage,
+        ),
+        usedCount,
+        totalCount,
+        // Legacy billing counts premium requests, which are a plan limit and not credits.
+        ...(plan.tokenBasedBilling ? { unit: "AIC" } : {}),
+        ...(resetsAt ? { resetsAt } : {}),
+      },
+    ],
+  });
 }
 
-export const readStoredCopilotToken = Effect.fn("readStoredCopilotToken")(function* (
-  environment: NodeJS.ProcessEnv = process.env,
-) {
-  const envToken =
-    environment.COPILOT_TOKEN?.trim() ||
-    environment.COPILOT_API_KEY?.trim() ||
-    environment.GITHUB_TOKEN?.trim() ||
-    environment.GH_TOKEN?.trim();
-  if (envToken) return envToken;
-
-  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
-  const path = yield* Effect.serviceOption(Path.Path);
-  const home = yield* Effect.serviceOption(HostProcess.HomeDirectory);
-
-  const homeDir = Option.isSome(home)
-    ? home.value
-    : environment.HOME || environment.USERPROFILE || "";
-
-  const candidatePaths: string[] = [];
-
-  if (homeDir) {
-    if (Option.isSome(path)) {
-      candidatePaths.push(
-        path.value.join(homeDir, ".config", "github-copilot", "hosts.json"),
-        path.value.join(homeDir, ".config", "github-copilot", "apps.json"),
-      );
-    } else {
-      candidatePaths.push(
-        `${homeDir}/.config/github-copilot/hosts.json`,
-        `${homeDir}/.config/github-copilot/apps.json`,
-      );
+/** Takes the complete `Content-Length` frames off the front of a headless Copilot stdout buffer. */
+export function takeCopilotRpcMessages(buffer: Buffer): {
+  readonly messages: ReadonlyArray<unknown>;
+  readonly rest: Buffer;
+} {
+  const messages: Array<unknown> = [];
+  let rest = buffer;
+  while (true) {
+    const headerEnd = rest.indexOf(RPC_HEADER_END);
+    if (headerEnd < 0) break;
+    const bodyStart = headerEnd + RPC_HEADER_END.length;
+    const length = /content-length:\s*(\d+)/i.exec(rest.subarray(0, headerEnd).toString("latin1"));
+    if (length === null) {
+      rest = rest.subarray(bodyStart);
+      continue;
     }
+    const bodyEnd = bodyStart + Number(length[1]);
+    if (rest.length < bodyEnd) break;
+    const message = decodeJson(rest.subarray(bodyStart, bodyEnd).toString("utf8"));
+    if (Option.isSome(message)) messages.push(message.value);
+    rest = rest.subarray(bodyEnd);
   }
+  return { messages, rest };
+}
 
-  if (environment.LOCALAPPDATA) {
-    if (Option.isSome(path)) {
-      candidatePaths.push(
-        path.value.join(environment.LOCALAPPDATA, "github-copilot", "hosts.json"),
-        path.value.join(environment.LOCALAPPDATA, "github-copilot", "apps.json"),
-      );
-    } else {
-      candidatePaths.push(
-        `${environment.LOCALAPPDATA}/github-copilot/hosts.json`,
-        `${environment.LOCALAPPDATA}/github-copilot/apps.json`,
-      );
-    }
-  }
+function copilotRpcFrame(message: unknown): Uint8Array {
+  const body = Buffer.from(JSON.stringify(message), "utf8");
+  return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "latin1"), body]);
+}
 
-  if (environment.APPDATA) {
-    if (Option.isSome(path)) {
-      candidatePaths.push(
-        path.value.join(environment.APPDATA, "github-copilot", "hosts.json"),
-        path.value.join(environment.APPDATA, "github-copilot", "apps.json"),
-      );
-    } else {
-      candidatePaths.push(
-        `${environment.APPDATA}/github-copilot/hosts.json`,
-        `${environment.APPDATA}/github-copilot/apps.json`,
-      );
-    }
-  }
-
-  for (const filePath of candidatePaths) {
-    let content: string | undefined;
-    if (Option.isSome(fs)) {
-      const exists = yield* fs.value.exists(filePath).pipe(Effect.orElseSucceed(() => false));
-      if (exists) {
-        content = yield* fs.value
-          .readFileString(filePath)
-          .pipe(Effect.orElseSucceed(() => undefined));
-      }
-    }
-    if (!content) continue;
-
-    try {
-      const parsed = JSON.parse(content);
-      if (parsed && typeof parsed === "object") {
-        for (const hostData of Object.values(parsed)) {
-          if (hostData && typeof hostData === "object") {
-            const token =
-              (hostData as { oauth_token?: string; token?: string; access_token?: string })
-                .oauth_token ||
-              (hostData as { oauth_token?: string; token?: string; access_token?: string }).token ||
-              (hostData as { oauth_token?: string; token?: string; access_token?: string })
-                .access_token;
-            if (typeof token === "string" && token.trim().length > 0) {
-              return token.trim();
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore JSON parse error
-    }
-  }
-
-  return undefined;
-});
-
+/**
+ * Asks the instance's own Copilot CLI for its quota. The CLI resolves the signed-in account
+ * (its `COPILOT_HOME`, wrapper script and keychain), which a token read by T3 Code cannot.
+ */
 export const readCopilotUsageLimits = Effect.fn("readCopilotUsageLimits")(function* (
-  environment: NodeJS.ProcessEnv = process.env,
+  spawn: AcpSpawnInput,
 ) {
-  return yield* Effect.gen(function* () {
-    const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const token = yield* readStoredCopilotToken(environment);
-
-    if (!token) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "unsupported",
-        message: "No GitHub Copilot authentication token found.",
-      });
-    }
-
-    const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
-
-    if (Option.isSome(httpClient)) {
-      const request = HttpClientRequest.get("https://api.github.com/copilot_internal/user").pipe(
-        HttpClientRequest.bearerToken(token),
-        HttpClientRequest.setHeaders({
-          Accept: "application/json",
-          "User-Agent": "GitHubCopilotChat/0.24.1",
-          "Editor-Version": "vscode/1.96.2",
-        }),
-      );
-      const result = yield* httpClient.value.execute(request).pipe(
-        Effect.flatMap((response) => {
-          if (response.status < 200 || response.status >= 300) {
-            return Effect.fail(new Error(`HTTP ${response.status}`));
-          }
-          return response.json;
-        }),
-        Effect.map((json) => copilotUsageResponseToLimits(json, checkedAt)),
-        Effect.orElseSucceed(() =>
-          makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            message: "Failed to fetch GitHub Copilot usage limits.",
-          }),
-        ),
-      );
-      return result;
-    }
-
-    return yield* Effect.tryPromise({
-      try: async () => {
-        const response = await fetch("https://api.github.com/copilot_internal/user", {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/json",
-            "User-Agent": "GitHubCopilotChat/0.24.1",
-            "Editor-Version": "vscode/1.96.2",
-          },
-        });
-        if (!response.ok) {
-          return makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            message: `GitHub Copilot usage endpoint returned status ${response.status}`,
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const failed = (message: string) =>
+    makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed", message });
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const extendEnv = spawn.extendEnv ?? spawn.env === undefined;
+  const args = [
+    ...spawn.args.filter((arg) => arg !== "--acp" && arg !== "--stdio"),
+    "--headless",
+    "--stdio",
+    "--no-auto-update",
+  ];
+  const probe = Effect.gen(function* () {
+    const command =
+      spawn.shell === false
+        ? { command: spawn.command, args, shell: false }
+        : yield* resolveSpawnCommand(spawn.command, args, {
+            ...(spawn.env ? { env: spawn.env } : {}),
+            extendEnv,
           });
-        }
-        const json = await response.json();
-        return copilotUsageResponseToLimits(json, checkedAt);
-      },
-      catch: (cause) =>
-        makeUnavailableUsageLimits({
-          checkedAt,
-          reason: "probeFailed",
-          message: cause instanceof Error ? cause.message : "Failed to fetch Copilot usage limits",
-        }),
-    });
-  }).pipe(
-    Effect.catchDefect((cause) =>
-      Effect.succeed(
-        makeUnavailableUsageLimits({
-          checkedAt: new Date().toISOString(),
-          reason: "probeFailed",
-          message: cause instanceof Error ? cause.message : "Failed to fetch Copilot usage limits",
-        }),
+    const answered = yield* Deferred.make<void>();
+    const child = yield* spawner.spawn(
+      ChildProcess.make(command.command, command.args, {
+        ...(spawn.cwd ? { cwd: spawn.cwd } : {}),
+        ...(spawn.env ? { env: spawn.env } : {}),
+        extendEnv,
+        shell: command.shell,
+        // The server exits by itself once stdin closes, so it stays open until the answer.
+        stdin: Stream.concat(
+          Stream.make(
+            copilotRpcFrame({
+              jsonrpc: "2.0",
+              id: COPILOT_QUOTA_REQUEST_ID,
+              method: "account.getQuota",
+              params: {},
+            }),
+          ),
+          Stream.drain(Stream.fromEffect(Deferred.await(answered))),
+        ),
+        stderr: "ignore",
+        forceKillAfter: "5 seconds",
+      }),
+    );
+    const reply = yield* child.stdout.pipe(
+      Stream.mapAccum(
+        (): Buffer => Buffer.alloc(0),
+        (pending, chunk): readonly [Buffer, ReadonlyArray<Record<string, unknown>>] => {
+          const taken = takeCopilotRpcMessages(Buffer.concat([pending, chunk]));
+          return [
+            taken.rest,
+            taken.messages.flatMap((message) => {
+              const reply = record(message);
+              return reply ? [reply] : [];
+            }),
+          ];
+        },
       ),
-    ),
+      Stream.filter((message) => message.id === COPILOT_QUOTA_REQUEST_ID),
+      Stream.runHead,
+    );
+    yield* Deferred.succeed(answered, undefined);
+    yield* child.exitCode.pipe(Effect.timeoutOption("2 seconds"), Effect.ignore);
+    if (Option.isNone(reply)) return failed("GitHub Copilot did not answer the usage request.");
+    const error = record(reply.value.error)?.message;
+    if (reply.value.error !== undefined) {
+      return failed(
+        typeof error === "string" && error.trim().length > 0
+          ? `GitHub Copilot: ${error.trim()}`
+          : "GitHub Copilot could not report its usage.",
+      );
+    }
+    return copilotQuotaToLimits(reply.value.result, checkedAt);
+  });
+  return yield* probe.pipe(
+    Effect.scoped,
+    Effect.timeoutOption(COPILOT_QUOTA_TIMEOUT),
+    Effect.map(Option.getOrElse(() => failed("GitHub Copilot usage request timed out."))),
+    Effect.orElseSucceed(() => failed("Could not start GitHub Copilot to read its usage.")),
   );
 });

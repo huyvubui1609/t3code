@@ -401,6 +401,42 @@ export interface LimitAccount {
   readonly limits: ServerProviderUsageLimits;
 }
 
+/** Kiro bills only in credits; other providers mark a credit allowance with its unit. */
+function isCreditUsageWindow(
+  driver: ServerProvider["driver"],
+  window: ServerProviderUsageWindow,
+): boolean {
+  return driver === "kiro" || window.unit !== undefined;
+}
+
+/** Separates credit balances from plan limits; an account reporting both appears in each list. */
+export function partitionCreditAccounts(accounts: readonly LimitAccount[]): {
+  readonly plan: readonly LimitAccount[];
+  readonly credit: readonly LimitAccount[];
+} {
+  const plan: LimitAccount[] = [];
+  const credit: LimitAccount[] = [];
+  for (const account of accounts) {
+    const { windows } = account.limits;
+    const credits = windows.filter((window) => isCreditUsageWindow(account.driver, window));
+    if (credits.length === 0) {
+      plan.push(account);
+    } else if (credits.length === windows.length) {
+      credit.push(account);
+    } else {
+      credit.push({ ...account, limits: { ...account.limits, windows: credits } });
+      plan.push({
+        ...account,
+        limits: {
+          ...account.limits,
+          windows: windows.filter((window) => !credits.includes(window)),
+        },
+      });
+    }
+  }
+  return { plan, credit };
+}
+
 export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {
   const sources = new Map<
     string,

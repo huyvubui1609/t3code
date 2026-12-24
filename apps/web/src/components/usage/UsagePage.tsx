@@ -590,10 +590,8 @@ export function UsagePage() {
               />
             ) : showingCredits ? (
               <UsageCreditsSection
-                presentations={presentationsWithProviders}
                 selectedEnvironmentIds={selectedEnvironmentIds}
                 hiddenProviders={hiddenProviders}
-                merged={merged}
                 now={limitsNow}
               />
             ) : shown === null ? (
