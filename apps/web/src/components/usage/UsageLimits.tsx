@@ -407,7 +407,8 @@ export function UsageLimitsSection({
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
     [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
   );
-  const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
+  const isVisible = (driver: ServerProvider["driver"]) =>
+    !hiddenDrivers.has(driver) && driver !== "kiro";
   const selected = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
