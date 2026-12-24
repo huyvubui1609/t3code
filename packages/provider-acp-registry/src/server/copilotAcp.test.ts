@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
@@ -186,6 +187,40 @@ describe("readCopilotUsageLimits", () => {
         );
         assert.isDefined(limits.unavailable);
         assert.strictEqual(limits.unavailable?.reason, "unsupported");
+      }),
+    );
+  });
+
+  it.layer(NodeServices.layer)("fetches usage limits via HttpClient without throwing", (it) => {
+    it.effect("executes HttpClient request and decodes json", () =>
+      Effect.gen(function* () {
+        const fakeResponse = {
+          quota_reset_date: "2026-04-01T00:00:00.000Z",
+          quota_snapshots: {
+            chat: {
+              used_percent: 25,
+              entitlement: 1000,
+              remaining: 750,
+            },
+          },
+        };
+        const mockHttpClient = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(JSON.stringify(fakeResponse), { status: 200 }),
+            ),
+          ),
+        );
+
+        const limits = yield* readCopilotUsageLimits({ COPILOT_TOKEN: "mock-token" }).pipe(
+          Effect.provideService(HttpClient.HttpClient, mockHttpClient),
+        );
+
+        assert.isUndefined(limits.unavailable);
+        assert.strictEqual(limits.windows.length, 1);
+        assert.strictEqual(limits.windows[0]?.id, "chat");
+        assert.strictEqual(limits.windows[0]?.usedPercent, 25);
       }),
     );
   });

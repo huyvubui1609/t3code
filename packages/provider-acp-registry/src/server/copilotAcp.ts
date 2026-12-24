@@ -10,9 +10,7 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -528,67 +526,84 @@ export const readStoredCopilotToken = Effect.fn("readStoredCopilotToken")(functi
 export const readCopilotUsageLimits = Effect.fn("readCopilotUsageLimits")(function* (
   environment: NodeJS.ProcessEnv = process.env,
 ) {
-  const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const token = yield* readStoredCopilotToken(environment);
+  return yield* Effect.gen(function* () {
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const token = yield* readStoredCopilotToken(environment);
 
-  if (!token) {
-    return makeUnavailableUsageLimits({
-      checkedAt,
-      reason: "unsupported",
-      message: "No GitHub Copilot authentication token found.",
-    });
-  }
+    if (!token) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "No GitHub Copilot authentication token found.",
+      });
+    }
 
-  const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+    const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
 
-  if (Option.isSome(httpClient)) {
-    const request = HttpClientRequest.get("https://api.github.com/copilot_internal/user").pipe(
-      HttpClientRequest.bearerToken(token),
-      HttpClientRequest.setHeaders({
-        Accept: "application/json",
-        "User-Agent": "GitHubCopilotChat/0.24.1",
-        "Editor-Version": "vscode/1.96.2",
-      }),
-    );
-    const result = yield* httpClient.value.execute(request).pipe(
-      Effect.flatMap((response) => HttpClientResponse.json(response)),
-      Effect.map((json) => copilotUsageResponseToLimits(json, checkedAt)),
-      Effect.orElseSucceed(() =>
-        makeUnavailableUsageLimits({
-          checkedAt,
-          reason: "probeFailed",
-          message: "Failed to fetch GitHub Copilot usage limits.",
-        }),
-      ),
-    );
-    return result;
-  }
-
-  return yield* Effect.tryPromise({
-    try: async () => {
-      const response = await fetch("https://api.github.com/copilot_internal/user", {
-        headers: {
-          Authorization: `Bearer ${token}`,
+    if (Option.isSome(httpClient)) {
+      const request = HttpClientRequest.get("https://api.github.com/copilot_internal/user").pipe(
+        HttpClientRequest.bearerToken(token),
+        HttpClientRequest.setHeaders({
           Accept: "application/json",
           "User-Agent": "GitHubCopilotChat/0.24.1",
           "Editor-Version": "vscode/1.96.2",
-        },
-      });
-      if (!response.ok) {
-        return makeUnavailableUsageLimits({
+        }),
+      );
+      const result = yield* httpClient.value.execute(request).pipe(
+        Effect.flatMap((response) => {
+          if (response.status < 200 || response.status >= 300) {
+            return Effect.fail(new Error(`HTTP ${response.status}`));
+          }
+          return response.json;
+        }),
+        Effect.map((json) => copilotUsageResponseToLimits(json, checkedAt)),
+        Effect.orElseSucceed(() =>
+          makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "probeFailed",
+            message: "Failed to fetch GitHub Copilot usage limits.",
+          }),
+        ),
+      );
+      return result;
+    }
+
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const response = await fetch("https://api.github.com/copilot_internal/user", {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "User-Agent": "GitHubCopilotChat/0.24.1",
+            "Editor-Version": "vscode/1.96.2",
+          },
+        });
+        if (!response.ok) {
+          return makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "probeFailed",
+            message: `GitHub Copilot usage endpoint returned status ${response.status}`,
+          });
+        }
+        const json = await response.json();
+        return copilotUsageResponseToLimits(json, checkedAt);
+      },
+      catch: (cause) =>
+        makeUnavailableUsageLimits({
           checkedAt,
           reason: "probeFailed",
-          message: `GitHub Copilot usage endpoint returned status ${response.status}`,
-        });
-      }
-      const json = await response.json();
-      return copilotUsageResponseToLimits(json, checkedAt);
-    },
-    catch: (cause) =>
-      makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: cause instanceof Error ? cause.message : "Failed to fetch Copilot usage limits",
-      }),
-  });
+          message: cause instanceof Error ? cause.message : "Failed to fetch Copilot usage limits",
+        }),
+    });
+  }).pipe(
+    Effect.catchAllDefect((cause) =>
+      Effect.succeed(
+        makeUnavailableUsageLimits({
+          checkedAt: new Date().toISOString(),
+          reason: "probeFailed",
+          message: cause instanceof Error ? cause.message : "Failed to fetch Copilot usage limits",
+        }),
+      ),
+    ),
+  );
 });
